@@ -733,9 +733,15 @@ _GATE_BOUNDS = {
 }
 
 
-def clean_gates(gates: dict | None) -> dict:
-    """Merge a request's gate overrides onto the defaults, rejecting nonsense."""
+def clean_gates(gates: dict | None, interval: str | None = None) -> dict:
+    """Merge a request's gate overrides onto the timeframe's live gates.
+
+    A backtest with no overrides must measure the entries the app actually alerts
+    on, not the stricter defaults; otherwise its trade count understates the app.
+    """
     out = dict(DEFAULT_GATES)
+    if interval is not None:
+        out.update(live_gates(interval))
     for key, value in (gates or {}).items():
         if value is None:
             continue
@@ -760,8 +766,10 @@ def build_signal(symbol: str, interval: str, model_name: str, samples: int,
     return build_signal_from(run_forecast(symbol, interval, model_name, samples, frame))
 
 
-def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
-    # Live signals use the timeframe's profile; a backtest can override any gate.
+def build_signal_from(fc: dict, gates: dict | None = None,
+                      rule: str | None = None) -> dict:
+    # Live signals use the timeframe's profile; a backtest can override any gate,
+    # and may also swap the exit rule (hold vs bracket) to compare the two.
     g = {**DEFAULT_GATES, **live_gates(fc["interval"]), **(gates or {})}
     symbol = fc["symbol"]
     interval = fc["interval"]
@@ -809,7 +817,7 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
     paths_total = int(fc.get("samples") or 0)
     paths_agree = int(round(agreement * paths_total)) if paths_total else 0
 
-    rule = exit_rule(interval)
+    rule = rule or exit_rule(interval)
     atr_abs = atr / 100 * last
     entry = last
     if rule == "hold":
@@ -936,7 +944,8 @@ _current_scan: dict[str, str | None] = {"id": None}
 
 
 def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
-                      checkpoints: int, on_step=None, gates: dict | None = None) -> dict:
+                      checkpoints: int, on_step=None, gates: dict | None = None,
+                      rule: str | None = None) -> dict:
     """Replay history: what would the app have called, and was it right?
 
     Each window ends where the forecast window before it stopped, so the windows are
@@ -962,7 +971,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
             continue
         try:
             fc = forecast_frame(known, symbol, interval, model_name, samples)
-            signal = build_signal_from(fc, gates)
+            signal = build_signal_from(fc, gates, rule)
         except Exception:  # a window that fails simply is not scored
             continue
         engine = fc["engine"]
@@ -1057,6 +1066,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         "interval": interval,
         "model": model_name,
         "gates": gates or DEFAULT_GATES,
+        "exit_rule": rule or exit_rule(interval),
         "engine": engine or "unavailable",
         "windows": len(trades),
         "called": len(called),
@@ -1093,7 +1103,8 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
 
 
 def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
-                   checkpoints: int, gates: dict | None = None, record: bool = True) -> str:
+                   checkpoints: int, gates: dict | None = None, record: bool = True,
+                   rule: str | None = None) -> str:
     job_id = uuid.uuid4().hex[:12]
     job: dict[str, Any] = {
         "id": job_id,
@@ -1118,7 +1129,7 @@ def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
     def worker() -> None:
         try:
             result = simulate_backtest(symbol, interval, model_name, samples, checkpoints,
-                                       on_step=bump, gates=gates)
+                                       on_step=bump, gates=gates, rule=rule)
             if record:
                 scoreboard.record(result)
             job.update(status="done", result=result, done=result["windows"], total=result["windows"])
@@ -1426,6 +1437,9 @@ class BacktestBody(BaseModel):
     # entries than the app's live signals. Omitted = the live gates.
     gates: dict[str, Any] | None = None
     record: bool = True  # False = score it here without touching the scoreboard
+    # Optional exit override, so one history can be scored both ways: "hold"
+    # (run to the horizon) or "bracket" (1.5x ATR stop / 2x ATR target).
+    exit: str | None = None
 
 
 class ScoreBody(BaseModel):
@@ -1482,7 +1496,7 @@ def scoreboard_run(body: ScoreBody):
     if not 1 <= body.samples <= 10 or not 1 <= body.windows <= 30:
         raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
     return {"job": start_scoreboard_run(body.interval, body.model, body.samples, body.windows,
-                                        clean_gates(body.gates), body.record)}
+                                        clean_gates(body.gates, body.interval), body.record)}
 
 
 @app.post("/api/backtest")
@@ -1492,10 +1506,13 @@ def backtest_start(body: BacktestBody):
         raise HTTPException(400, "Add this ticker to your watchlist first.")
     if body.interval not in INTERVAL_MS or body.model not in MODELS:
         raise HTTPException(400, "Unsupported interval or model.")
+    if body.exit not in (None, "hold", "bracket"):
+        raise HTTPException(400, "exit must be 'hold' or 'bracket'.")
     if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 30:
         raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
     return {"job": start_backtest(symbol, body.interval, body.model, body.samples,
-                                  body.checkpoints, clean_gates(body.gates), body.record)}
+                                  body.checkpoints, clean_gates(body.gates, body.interval),
+                                  body.record, rule=body.exit)}
 
 
 @app.get("/api/backtest/{job_id}")
