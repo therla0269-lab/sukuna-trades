@@ -53,6 +53,9 @@ RANGES = {"5m": "5d", "15m": "1mo", "1h": "6mo", "1d": "2y"}
 # A backtest may look further back than one forecast window, so it can score more
 # independent windows. Each forecast still sees only LOOKBACK candles.
 BACKTEST_BARS = max(256, int(os.environ.get("BACKTEST_BARS", "1000")))
+# Most sample paths decoded in one batched graph pass. Each extra path adds to the
+# peak memory of the ONNX run, and the free host has 512 MB in total.
+LITE_BATCH = max(1, int(os.environ.get("LITE_BATCH", "4")))
 INTERVAL_LABEL = {"5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "1d": "1 day"}
 
 # Starting watchlist. The live list is edited in the app and stored in state/watchlist.json.
@@ -370,18 +373,25 @@ def forecast_frame(df: pd.DataFrame, symbol: str, interval: str, model_name: str
                 future_ms = [last_ms + step * (i + 1) for i in range(PRED_LEN)]
                 y_ts = pd.Series(pd.to_datetime(future_ms, unit="ms"))
                 if getattr(predictor, "supports_paths", False):
-                    # All sample paths in one batched pass: same maths, far less overhead.
-                    paths = predictor.predict(
-                        df=df[COLS],
-                        x_timestamp=x_ts,
-                        y_timestamp=y_ts,
-                        pred_len=PRED_LEN,
-                        T=1.0,
-                        top_p=0.9,
-                        sample_count=samples,
-                        return_paths=True,
-                    )
-                    stack = np.asarray(paths)[:, :, :4]
+                    # Batched paths: same maths, far less overhead. On the small host the
+                    # batch is the memory peak, so 8 paths run as two passes of 4 here
+                    # (a single pass of 8 was killed by the 512 MB limit).
+                    cap = LITE_BATCH if LITE_ENGINE else samples
+                    chunks = [min(cap, samples - i) for i in range(0, samples, cap)] or [1]
+                    parts = []
+                    for n in chunks:
+                        paths = predictor.predict(
+                            df=df[COLS],
+                            x_timestamp=x_ts,
+                            y_timestamp=y_ts,
+                            pred_len=PRED_LEN,
+                            T=1.0,
+                            top_p=0.9,
+                            sample_count=n,
+                            return_paths=True,
+                        )
+                        parts.append(np.asarray(paths)[:, :, :4])
+                    stack = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
                 else:
                     runs = []
                     for _ in range(samples):
