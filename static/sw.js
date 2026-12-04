@@ -1,5 +1,10 @@
-/* Shows push alerts from the signal watcher, caches the app shell, and opens the app when tapped. */
-const CACHE = "kronos-v3";
+/* Shows push alerts from the signal watcher, caches the app shell, and opens the app when tapped.
+
+   The shell is network-first on purpose. Cache-first with a fixed cache name meant a
+   phone kept running whatever build it saw the first time, so fixes never reached it
+   (a broken chart stayed broken until the site data was cleared by hand). The cache
+   is still there for offline use, just never in front of a live network. */
+const CACHE = "kronos-v4";
 const SHELL = ["/", "/static/index.html", "/static/manifest.json", "/static/icon.svg"];
 
 self.addEventListener("install", event => {
@@ -21,20 +26,17 @@ self.addEventListener("fetch", event => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
-  // Only cache same-origin app shell; let API calls go to the network.
+  // Only same-origin app files; API calls always go straight to the network.
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
   event.respondWith(
-    caches.match(req).then(cached => {
-      const network = fetch(req).then(resp => {
-        if (resp && resp.status === 200) {
-          const copy = resp.clone();
-          caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
-        }
-        return resp;
-      }).catch(() => cached);
-      return cached || network;
-    })
+    fetch(req).then(resp => {
+      if (resp && resp.status === 200) {
+        const copy = resp.clone();
+        caches.open(CACHE).then(c => c.put(req, copy)).catch(() => {});
+      }
+      return resp;
+    }).catch(() => caches.match(req))
   );
 });
 

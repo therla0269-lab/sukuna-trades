@@ -49,7 +49,10 @@ MODELS = {
 # with this, and Kronos sets its own reference window well below the 2048 context.
 LOOKBACK = max(64, int(os.environ.get("LOOKBACK", "512")))
 INTERVAL_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000}
-RANGES = {"5m": "5d", "15m": "1mo", "1h": "3mo", "1d": "2y"}
+RANGES = {"5m": "5d", "15m": "1mo", "1h": "6mo", "1d": "2y"}
+# A backtest may look further back than one forecast window, so it can score more
+# independent windows. Each forecast still sees only LOOKBACK candles.
+BACKTEST_BARS = max(256, int(os.environ.get("BACKTEST_BARS", "1000")))
 INTERVAL_LABEL = {"5m": "5 minutes", "15m": "15 minutes", "1h": "1 hour", "1d": "1 day"}
 
 # Starting watchlist. The live list is edited in the app and stored in state/watchlist.json.
@@ -667,6 +670,32 @@ DEFAULT_GATES: dict[str, Any] = {
     "require_trend": True,   # only take trades in the direction of the 20/50 EMA trend
 }
 
+# What live alerts use, per timeframe. Intraday forecasts fired far too rarely at the
+# strict defaults on a full watchlist, so they run a looser entry; daily candles keep
+# the trend filter because their raw direction is the weaker part.
+GATE_PROFILES: dict[str, dict] = {
+    "strict": {},
+    "intraday": {
+        "min_confidence": 66.0,
+        "min_agreement": 0.60,
+        "min_move_pct": 0.20,
+        "min_edge": 0.12,
+        "require_trend": False,
+    },
+    "daily": {
+        "min_confidence": 64.0,
+        "min_agreement": 0.55,
+        "min_move_pct": 0.15,
+        "min_edge": 0.10,
+        "require_trend": True,
+    },
+}
+
+
+def live_gates(interval: str) -> dict:
+    return GATE_PROFILES["daily" if interval == "1d" else "intraday"]
+
+
 _GATE_BOUNDS = {
     "min_confidence": (0.0, 100.0),
     "min_agreement": (0.0, 1.0),
@@ -704,7 +733,8 @@ def build_signal(symbol: str, interval: str, model_name: str, samples: int,
 
 
 def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
-    g = {**DEFAULT_GATES, **(gates or {})}
+    # Live signals use the timeframe's profile; a backtest can override any gate.
+    g = {**DEFAULT_GATES, **live_gates(fc["interval"]), **(gates or {})}
     symbol = fc["symbol"]
     interval = fc["interval"]
     last = fc["last_close"]
@@ -851,7 +881,11 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
     non-overlapping. Stops are checked before targets inside the same candle
     (conservative), and the direction is scored on the real close PRED_LEN candles later.
     """
-    df = fetch_candles(symbol, interval, min(MODELS[model_name][2], LOOKBACK))
+    # Intraday history can go deeper than one forecast window; daily is capped by
+    # how much history Yahoo serves. Either way each forecast is fed LOOKBACK bars.
+    context = min(MODELS[model_name][2], LOOKBACK)
+    history = context if interval == "1d" else max(context, BACKTEST_BARS)
+    df = fetch_candles(symbol, interval, min(history, context * 4))
     min_history = 120
     usable = max(1, (len(df) - min_history) // PRED_LEN - 1)
     windows = max(1, min(checkpoints, usable))

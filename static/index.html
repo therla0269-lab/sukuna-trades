@@ -14,7 +14,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<script src="/static/vendor/lightweight-charts.js"></script>
 <style>
 :root{
   --bg:#0b0f14; --panel:#131a22; --panel2:#172029; --line:#222d39; --text:#e6edf5; --muted:#8595a6;
@@ -73,6 +73,9 @@ section{animation:fade .18s ease}
 .price span{font-family:"IBM Plex Sans",sans-serif;font-size:14px;margin-left:8px}
 .up{color:var(--up)} .down{color:var(--down)} .muted{color:var(--muted)}
 .plan{margin:10px 0 0;font-size:14px;line-height:1.5;color:#cfdae6}
+.verdict{margin:8px 0 2px;font-size:17px;font-weight:600;letter-spacing:-.01em}
+.verdict.call{color:var(--up)} .verdict.put{color:var(--down)} .verdict.wait{color:var(--muted)}
+.verdict small{display:block;font-size:12.5px;font-weight:400;color:var(--muted);margin-top:3px;letter-spacing:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:1px;margin:14px -16px 0;
   background:var(--line);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .grid div{background:var(--panel);padding:11px 16px}
@@ -318,7 +321,7 @@ section{animation:fade .18s ease}
 
 <script>
 const state = {interval:'1h', items:[], detail:null, symbol:null, timer:null, charts:{},
-  budget: Number(localStorage.getItem('kronos-budget')) || 0, best: null};
+  loadingSymbol:null, budget: Number(localStorage.getItem('kronos-budget')) || 0, best: null};
 
 /* ---------- install as app ---------- */
 let deferredInstall = null;
@@ -412,7 +415,9 @@ function renderHero(item){
     </div>
     <h2>${esc(item.symbol)} <small>${esc(item.name)}</small></h2>
     <div class="price">$${money(item.price)} <span class="${dirClass(item.change_pct)}">${pct(item.change_pct)}</span></div>
-    <p class="plan">${esc(item.plan)}</p>
+    <p class="verdict ${cls}">${item.action === 'CALL' ? 'Buy a CALL on ' + esc(item.symbol)
+      : item.action === 'PUT' ? 'Buy a PUT on ' + esc(item.symbol)
+      : 'No trade on ' + esc(item.symbol) + ' — wait'}<small>${esc(item.plan)}</small></p>
     <div class="grid">
       <div><span>Entry</span><b>$${money(item.entry)}</b></div>
       <div><span>Target</span><b class="${item.action === 'PUT' ? 'down' : 'up'}">$${money(item.target)}</b></div>
@@ -493,7 +498,11 @@ function renderPredTable(d){
 function css(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
 function drawChart(d){
-  $('#chartMsg').classList.add('hide');
+  // showChartMsg() sets an inline display, so clearing the class alone left the
+  // "Running the model…" overlay sitting on top of a perfectly good chart.
+  const msg = $('#chartMsg');
+  msg.classList.add('hide');
+  msg.style.display = 'none';
   const box = $('#chartBox');
   if(state.charts.main){ state.charts.main.remove(); state.charts.main = null; }
   const chart = LightweightCharts.createChart(box, {
@@ -532,6 +541,11 @@ function showChartMsg(msg, isErr){
 }
 
 async function openSymbol(symbol){
+  // One forecast request at a time. openSymbol() switches to the chart tab, which
+  // used to call openSymbol() again while the first request was still in flight,
+  // flooding /api/forecast until the browser ran out of connections.
+  if(state.loadingSymbol) return;
+  state.loadingSymbol = symbol;
   state.symbol = symbol;
   document.querySelectorAll('#symbolChips .chip').forEach(c =>
     c.classList.toggle('active', c.dataset.symbol === symbol));
@@ -551,6 +565,8 @@ async function openSymbol(symbol){
     renderPredTable(d);
   }catch(e){
     showChartMsg('Could not build the forecast: ' + e.message, true);
+  }finally{
+    state.loadingSymbol = null;
   }
 }
 
@@ -605,7 +621,8 @@ function setTab(tab){
     $('#view-' + name).classList.toggle('hidden', name !== tab);
     document.querySelector(`.tabbar button[data-tab="${name}"]`).classList.toggle('active', name === tab);
   });
-  if(tab === 'chart' && !state.detail && state.items.length) openSymbol(state.symbol || state.items[0].symbol);
+  if(tab === 'chart' && !state.detail && !state.loadingSymbol && state.items.length)
+    openSymbol(state.symbol || state.items[0].symbol);
   if(tab === 'test'){ renderBtSymbols(); loadScoreboard(); }
   window.scrollTo({top:0, behavior:'smooth'});
 }
