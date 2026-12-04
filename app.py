@@ -711,6 +711,18 @@ def live_gates(interval: str) -> dict:
     return GATE_PROFILES["daily" if interval == "1d" else "intraday"]
 
 
+# How a called trade is meant to be exited, per timeframe. On the same 112 daily
+# windows (scripts/exit_rules.py) holding to the end of the 24-candle horizon was
+# the only rule with a P&L confidence interval clear of zero; the 1.5x ATR stop /
+# 2x ATR target gave back most of the move, and a trailing stop lost money. Daily
+# therefore runs without a bracket; intraday keeps it, where it was least bad.
+EXIT_RULES: dict[str, str] = {"daily": "hold", "intraday": "bracket"}
+
+
+def exit_rule(interval: str) -> str:
+    return EXIT_RULES["daily" if interval == "1d" else "intraday"]
+
+
 _GATE_BOUNDS = {
     "min_confidence": (0.0, 100.0),
     "min_agreement": (0.0, 1.0),
@@ -797,18 +809,25 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
     paths_total = int(fc.get("samples") or 0)
     paths_agree = int(round(agreement * paths_total)) if paths_total else 0
 
+    rule = exit_rule(interval)
     atr_abs = atr / 100 * last
-    if side == "CALL":
-        entry, stop = last, last - 1.5 * atr_abs
+    entry = last
+    if rule == "hold":
+        # Leave the trade alone until the forecast window ends: no stop, no target.
+        stop = None
+        target = end["close"]
+        rr = None
+    elif side == "CALL":
+        stop = last - 1.5 * atr_abs
         target = max(end["close"], last + 2.0 * atr_abs)
     elif side == "PUT":
-        entry, stop = last, last + 1.5 * atr_abs
+        stop = last + 1.5 * atr_abs
         target = min(end["close"], last - 2.0 * atr_abs)
     else:
-        entry, stop, target = last, last - 1.5 * atr_abs, last + 2.0 * atr_abs
+        stop, target = last - 1.5 * atr_abs, last + 2.0 * atr_abs
 
-    risk = abs(entry - stop)
-    rr = abs(target - entry) / risk if risk else 0.0
+    risk = abs(entry - stop) if stop is not None else 0.0
+    rr = abs(target - entry) / risk if risk else None
 
     checks = [
         {"label": "Setup score", "value": f"{confidence:.0f} / 100", "need": f"{g['min_confidence']:g}+",
@@ -823,9 +842,15 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
          "pass": edge_ok},
         {"label": "Trend", "value": trend, "need": "down" if side == "PUT" else "up",
          "pass": trend_ok},
-        {"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{g['min_rr']:.1f}×+",
-         "pass": rr >= g["min_rr"]},
     ]
+    if rule == "hold":
+        # Nothing to reward/risk against a stop that does not exist; the exit is the
+        # end of the forecast window, so the trade always runs its full horizon.
+        checks.append({"label": "Exit rule", "value": "hold to horizon", "need": "no stop",
+                       "pass": True})
+    else:
+        checks.append({"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{g['min_rr']:.1f}×+",
+                       "pass": rr >= g["min_rr"]})
     action = side if (side is not None and all(c["pass"] for c in checks)) else "WAIT"
 
     minutes = PRED_LEN * INTERVAL_MS[interval] // 60_000
@@ -843,6 +868,9 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
         strike = _nearest_strike(entry, _strike_step(last))
         contract = f"{symbol} {strike:g} {'C' if action == 'CALL' else 'P'} · exp {expiry.strftime('%d %b')}"
         plan = f"Buy a {action} when {symbol} is near {entry:,.2f}."
+        if rule == "hold":
+            plan += (f" Hold to the end of the horizon (about {_human_period(minutes)}); "
+                     "no stop and no target.")
         option = estimate_option(last, strike, expiry, interval, fc, action)
 
     rationale = [
@@ -853,6 +881,11 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
         f"Trend is {trend}; volatility is {atr:.2f}% per candle.",
         f"Likely final close lands between {band['lo']:,.2f} and {band['hi']:,.2f}.",
     ]
+    if rule == "hold":
+        rationale.append(
+            "Exit: hold to the end of the horizon, no stop or target — on daily history "
+            "that was the only exit rule that made money."
+        )
 
     return {
         "symbol": symbol,
@@ -868,6 +901,7 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
         "target": target,
         "stop": stop,
         "rr": rr,
+        "exit_rule": rule,
         "strike": strike,
         "expiry": expiry.isoformat(),
         "expiry_label": expiry.strftime("%a %d %b %Y"),
@@ -939,8 +973,8 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
             "action": signal["action"],
             "confidence": signal["confidence"],
             "entry": round(entry, 4),
-            "target": round(signal["target"], 4),
-            "stop": round(signal["stop"], 4),
+            "target": round(signal["target"], 4) if signal["target"] is not None else None,
+            "stop": round(signal["stop"], 4) if signal["stop"] is not None else None,
             "predicted_move": round(signal["expected_change_pct"], 2),
             "actual_move": round(actual_move, 2),
             "outcome": "no trade",
@@ -950,26 +984,28 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         }
         if signal["action"] in ("CALL", "PUT"):
             side = signal["action"]
-            outcome = "expired"
+            held = signal.get("exit_rule") == "hold"
+            outcome = "horizon" if held else "expired"
             exit_spot = float(future["close"].iloc[-1])
             exit_ms = int(future["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
-            for _, bar in future.iterrows():
-                hit = None
-                if side == "CALL":
-                    if float(bar["low"]) <= signal["stop"]:
-                        hit = "stop"
-                    elif float(bar["high"]) >= signal["target"]:
-                        hit = "target"
-                else:
-                    if float(bar["high"]) >= signal["stop"]:
-                        hit = "stop"
-                    elif float(bar["low"]) <= signal["target"]:
-                        hit = "target"
-                if hit:
-                    outcome = hit
-                    exit_spot = float(signal["stop"] if hit == "stop" else signal["target"])
-                    exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
-                    break
+            if not held:
+                for _, bar in future.iterrows():
+                    hit = None
+                    if side == "CALL":
+                        if float(bar["low"]) <= signal["stop"]:
+                            hit = "stop"
+                        elif float(bar["high"]) >= signal["target"]:
+                            hit = "target"
+                    else:
+                        if float(bar["high"]) >= signal["stop"]:
+                            hit = "stop"
+                        elif float(bar["low"]) <= signal["target"]:
+                            hit = "target"
+                    if hit:
+                        outcome = hit
+                        exit_spot = float(signal["stop"] if hit == "stop" else signal["target"])
+                        exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
+                        break
             row["outcome"] = outcome
             row["correct"] = actual_move > 0 if side == "CALL" else actual_move < 0
 
@@ -1029,6 +1065,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         "targets": len([t for t in called if t["outcome"] == "target"]),
         "stops": len([t for t in called if t["outcome"] == "stop"]),
         "expired": len([t for t in called if t["outcome"] == "expired"]),
+        "held_to_horizon": len([t for t in called if t["outcome"] == "horizon"]),
         "calls": {"count": len(calls), "hit_rate": rate(calls)},
         "puts": {"count": len(puts), "hit_rate": rate(puts)},
         "forecast_hit_rate": round(100 * len([t for t in leaned if t["lean_right"]]) / len(leaned), 1)

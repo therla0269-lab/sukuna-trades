@@ -217,10 +217,16 @@ def build_payload(alerts: list[dict]) -> dict:
         agreed = (f"{first['paths_agree']}/{first['paths_total']} paths agree"
                   if first.get("paths_total") else f"setup score {first['confidence']}")
         title = f"{first['action']} {first['symbol']} · {agreed}"
-        body = (
-            f"Entry {first['entry']:.2f} → target {first['target']:.2f}, "
-            f"stop {first['stop']:.2f}. {first['contract']}."
-        )
+        if first.get("stop") is None:
+            body = (
+                f"Entry {first['entry']:.2f} → hold to the horizon "
+                f"({first.get('hold') or 'end of forecast'}), no stop. {first['contract']}."
+            )
+        else:
+            body = (
+                f"Entry {first['entry']:.2f} → target {first['target']:.2f}, "
+                f"stop {first['stop']:.2f}. {first['contract']}."
+            )
         option = first.get("option") or {}
         if option.get("contract_cost"):
             body += f" ≈ ${option['contract_cost']:,.0f} per contract."

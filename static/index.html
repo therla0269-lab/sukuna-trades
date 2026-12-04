@@ -244,7 +244,7 @@ section{animation:fade .18s ease}
 
     <div class="card">
       <h2 style="margin:0 0 6px;font-size:18px">Was it right?</h2>
-      <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle.</p>
+      <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle. Daily windows now hold to the end of the horizon (no stop or target), because that was the only exit rule that made money on daily history.</p>
       <div class="chiprow" id="btSymbols" style="padding:6px 0 12px;max-width:none"></div>
       <button class="tap" id="btRun">Run backtest</button>
       <p class="note" id="btStatus" style="margin-bottom:0">Pick a ticker, then run. Twelve windows takes about a minute on CPU.</p>
@@ -262,7 +262,7 @@ section{animation:fade .18s ease}
         <li><b>Expected move</b> — predicted % change across the whole horizon. Needs <b>0.50%+</b>.</li>
         <li><b>Edge vs noise</b> — expected move divided by a normal horizon-sized move. Needs <b>0.35×+</b>.</li>
         <li><b>Trend</b> — the 20-candle EMA must agree: up for CALL, down for PUT.</li>
-        <li><b>Reward / risk</b> — target distance against the 1.5× ATR stop. Needs <b>1.3×+</b>.</li>
+        <li><b>Reward / risk</b> — target distance against the 1.5× ATR stop. Needs <b>1.3×+</b>. Only checked on intraday candles: daily trades hold to the end of the horizon instead, so there is no stop to measure against and the check becomes <b>Exit rule</b>.</li>
       </ul>
       <p class="note" style="margin-bottom:0">Fail any one and the answer is <b>WAIT</b>, with the failing checks shown on the card. That is deliberate: fewer, stronger calls instead of a signal on everything.</p>
     </div>
@@ -274,7 +274,7 @@ section{animation:fade .18s ease}
         <li><b>Paths agreeing</b> is a count, not a probability: the model simulates 8 possible futures and this says how many of them finished on the called side.</li>
         <li><b>Setup score</b> (0–100) ranks setups by blending path agreement with the size of the move against normal volatility. It is a ranking, not an odds figure.</li>
         <li><b>Forecast size</b> ignores any forecast that sees less than a 1% move — measured over 240 hourly windows those were no better than a coin toss.</li>
-        <li><b>Entry</b> is the price to buy near. <b>Target</b> is where the model expects the move to end. <b>Stop</b> is 1.5× the average candle range away.</li>
+        <li><b>Entry</b> is the price to buy near. <b>Target</b> is where the model expects the move to end. On intraday candles <b>Stop</b> is 1.5× the average candle range away; on daily candles there is <b>no stop</b> — the trade is held to the end of the 24-candle horizon, which tested better than any bracket.</li>
         <li><b>Contract + expiry</b> picks the nearest sensible strike and the first Friday after the forecast window ends.</li>
         <li><b>Enter by / Exit by</b> are the exact dates and times the forecast covers. After that, run a fresh scan.</li>
         <li><b>Premium / cost</b> is an estimate: the app prices the suggested strike with Black-Scholes using the model's own volatility. One contract covers 100 shares, so cost = premium × 100. Real quotes add a spread.</li>
@@ -425,8 +425,8 @@ function renderHero(item){
     <div class="grid">
       <div><span>Entry</span><b>$${money(item.entry)}</b></div>
       <div><span>Target</span><b class="${item.action === 'PUT' ? 'down' : 'up'}">$${money(item.target)}</b></div>
-      <div><span>Stop</span><b class="${item.action === 'PUT' ? 'up' : 'down'}">$${money(item.stop)}</b></div>
-      <div><span>Reward / risk</span><b>${item.rr.toFixed(1)}×</b></div>
+      <div><span>Stop</span><b class="${item.stop == null ? 'muted' : item.action === 'PUT' ? 'up' : 'down'}">${item.stop == null ? 'none — hold' : '$' + money(item.stop)}</b></div>
+      <div><span>Reward / risk</span><b>${item.rr == null ? '—' : item.rr.toFixed(1) + '×'}</b></div>
     </div>
     <div class="kv">
       <div><span>Contract</span><b>${esc(item.contract)}</b></div>
@@ -922,7 +922,7 @@ function renderBacktest(r){
     <h2 style="font-size:20px">${esc(headline)}</h2>
     <p class="plan">${none
       ? `Every window was a WAIT, so no trades to score. The raw forecast still pointed somewhere in ${r.forecast_scored} of them.`
-      : `${r.called} of ${r.windows} windows produced a trade: ${r.targets} hit target, ${r.stops} hit stop, ${r.expired} expired. Buying one contract per signal: <b>${cash(r.pnl_per_contract)}</b> (${r.profitable_trades} up, ${r.losing_trades} down).`}</p>
+      : `${r.called} of ${r.windows} windows produced a trade: ${r.targets} hit target, ${r.stops} hit stop, ${r.held_to_horizon || 0} held to the horizon, ${r.expired} expired. Buying one contract per signal: <b>${cash(r.pnl_per_contract)}</b> (${r.profitable_trades} up, ${r.losing_trades} down).`}</p>
     ${r.called > 0 && r.called < 5 ? `<p class="note" style="margin:8px 0 0">Only ${r.called} trade${r.called === 1 ? '' : 's'} were called, so this rate is a hint rather than proof — try another ticker or timeframe.</p>` : ''}
     <div class="grid">
       <div><span>Trades called</span><b>${r.called} / ${r.windows}</b></div>
