@@ -656,11 +656,43 @@ def _human_period(minutes: int) -> str:
 
 
 # A CALL or PUT is only called when every gate below passes.
-MIN_CONFIDENCE = 70   # blended agreement + expected-move score (0-100)
-MIN_AGREEMENT = 0.70  # share of simulated paths finishing in the same direction
-MIN_MOVE_PCT = 0.50   # expected % move across the whole forecast horizon
-MIN_EDGE = 0.35       # expected move divided by a normal horizon-sized move
-MIN_RR = 1.30         # reward-to-risk at the 1.5x ATR stop
+# Live signals always use DEFAULT_GATES. A backtest may pass its own copy of these
+# so looser or tighter entries can be measured without changing what the app alerts on.
+DEFAULT_GATES: dict[str, Any] = {
+    "min_confidence": 70.0,  # blended agreement + expected-move score (0-100)
+    "min_agreement": 0.70,   # share of simulated paths finishing in the same direction
+    "min_move_pct": 0.50,    # expected % move across the whole forecast horizon
+    "min_edge": 0.35,        # expected move divided by a normal horizon-sized move
+    "min_rr": 1.30,          # reward-to-risk at the 1.5x ATR stop
+    "require_trend": True,   # only take trades in the direction of the 20/50 EMA trend
+}
+
+_GATE_BOUNDS = {
+    "min_confidence": (0.0, 100.0),
+    "min_agreement": (0.0, 1.0),
+    "min_move_pct": (0.0, 50.0),
+    "min_edge": (0.0, 10.0),
+    "min_rr": (0.0, 20.0),
+}
+
+
+def clean_gates(gates: dict | None) -> dict:
+    """Merge a request's gate overrides onto the defaults, rejecting nonsense."""
+    out = dict(DEFAULT_GATES)
+    for key, value in (gates or {}).items():
+        if value is None:
+            continue
+        if key == "require_trend":
+            out[key] = bool(value)
+            continue
+        if key not in _GATE_BOUNDS:
+            raise HTTPException(400, f"Unknown gate '{key}'.")
+        lo, hi = _GATE_BOUNDS[key]
+        val = float(value)
+        if not lo <= val <= hi:
+            raise HTTPException(400, f"{key} must be between {lo:g} and {hi:g}.")
+        out[key] = val
+    return out
 
 # Used only to price the suggested contract (premium estimate), never for signals.
 RISK_FREE_RATE = float(os.environ.get("RISK_FREE_RATE", "0.045"))
@@ -671,7 +703,8 @@ def build_signal(symbol: str, interval: str, model_name: str, samples: int,
     return build_signal_from(run_forecast(symbol, interval, model_name, samples, frame))
 
 
-def build_signal_from(fc: dict) -> dict:
+def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
+    g = {**DEFAULT_GATES, **(gates or {})}
     symbol = fc["symbol"]
     interval = fc["interval"]
     last = fc["last_close"]
@@ -688,26 +721,27 @@ def build_signal_from(fc: dict) -> dict:
     bear = 100 - bull
 
     # Which way the blended score leans, if it leans strongly enough to matter.
-    if bull >= MIN_CONFIDENCE:
+    if bull >= g["min_confidence"]:
         side = "CALL"
-    elif bear >= MIN_CONFIDENCE:
+    elif bear >= g["min_confidence"]:
         side = "PUT"
     else:
         side = None
 
+    want = "down" if side == "PUT" else "up"
     if side == "PUT":
         confidence, agreement = bear, 1 - prob_up
         move_ok, edge_ok, trend_ok = (
-            exp_ret <= -MIN_MOVE_PCT,
-            edge <= -MIN_EDGE,
-            trend == "down",
+            exp_ret <= -g["min_move_pct"],
+            edge <= -g["min_edge"],
+            (trend == want) if g["require_trend"] else True,
         )
     else:
         confidence, agreement = bull, prob_up
         move_ok, edge_ok, trend_ok = (
-            exp_ret >= MIN_MOVE_PCT,
-            edge >= MIN_EDGE,
-            trend == "up",
+            exp_ret >= g["min_move_pct"],
+            edge >= g["min_edge"],
+            (trend == want) if g["require_trend"] else True,
         )
 
     atr_abs = atr / 100 * last
@@ -724,18 +758,18 @@ def build_signal_from(fc: dict) -> dict:
     rr = abs(target - entry) / risk if risk else 0.0
 
     checks = [
-        {"label": "Setup strength", "value": f"{confidence:.0f}", "need": f"{MIN_CONFIDENCE}+",
-         "pass": confidence >= MIN_CONFIDENCE},
+        {"label": "Setup strength", "value": f"{confidence:.0f}", "need": f"{g['min_confidence']:g}+",
+         "pass": confidence >= g["min_confidence"]},
         {"label": "Paths agreeing", "value": f"{agreement * 100:.0f}%",
-         "need": f"{MIN_AGREEMENT * 100:.0f}%+", "pass": agreement >= MIN_AGREEMENT},
-        {"label": "Expected move", "value": f"{exp_ret:+.2f}%", "need": f"{MIN_MOVE_PCT:.1f}%+",
+         "need": f"{g['min_agreement'] * 100:.0f}%+", "pass": agreement >= g["min_agreement"]},
+        {"label": "Expected move", "value": f"{exp_ret:+.2f}%", "need": f"{g['min_move_pct']:.1f}%+",
          "pass": move_ok},
-        {"label": "Edge vs noise", "value": f"{edge:+.2f}×", "need": f"{MIN_EDGE:.2f}×+",
+        {"label": "Edge vs noise", "value": f"{edge:+.2f}×", "need": f"{g['min_edge']:.2f}×+",
          "pass": edge_ok},
         {"label": "Trend", "value": trend, "need": "down" if side == "PUT" else "up",
          "pass": trend_ok},
-        {"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{MIN_RR:.1f}×+",
-         "pass": rr >= MIN_RR},
+        {"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{g['min_rr']:.1f}×+",
+         "pass": rr >= g["min_rr"]},
     ]
     action = side if (side is not None and all(c["pass"] for c in checks)) else "WAIT"
 
@@ -810,7 +844,7 @@ _current_scan: dict[str, str | None] = {"id": None}
 
 
 def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
-                      checkpoints: int, on_step=None) -> dict:
+                      checkpoints: int, on_step=None, gates: dict | None = None) -> dict:
     """Replay history: what would the app have called, and was it right?
 
     Each window ends where the forecast window before it stopped, so the windows are
@@ -832,7 +866,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
             continue
         try:
             fc = forecast_frame(known, symbol, interval, model_name, samples)
-            signal = build_signal_from(fc)
+            signal = build_signal_from(fc, gates)
         except Exception:  # a window that fails simply is not scored
             continue
         engine = fc["engine"]
@@ -924,6 +958,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         "symbol": symbol,
         "interval": interval,
         "model": model_name,
+        "gates": gates or DEFAULT_GATES,
         "engine": engine or "unavailable",
         "windows": len(trades),
         "called": len(called),
@@ -959,7 +994,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
 
 
 def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
-                   checkpoints: int) -> str:
+                   checkpoints: int, gates: dict | None = None, record: bool = True) -> str:
     job_id = uuid.uuid4().hex[:12]
     job: dict[str, Any] = {
         "id": job_id,
@@ -968,6 +1003,7 @@ def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
         "total": checkpoints,
         "symbol": symbol,
         "interval": interval,
+        "gates": gates or DEFAULT_GATES,
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     with _backtest_lock:
@@ -982,8 +1018,10 @@ def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
 
     def worker() -> None:
         try:
-            result = simulate_backtest(symbol, interval, model_name, samples, checkpoints, on_step=bump)
-            scoreboard.record(result)
+            result = simulate_backtest(symbol, interval, model_name, samples, checkpoints,
+                                       on_step=bump, gates=gates)
+            if record:
+                scoreboard.record(result)
             job.update(status="done", result=result, done=result["windows"], total=result["windows"])
         except HTTPException as exc:
             job.update(status="error", error=exc.detail)
@@ -994,7 +1032,8 @@ def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
     return job_id
 
 
-def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoints: int) -> str:
+def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoints: int,
+                         gates: dict | None = None, record: bool = True) -> str:
     """Backtest every watchlist ticker in turn, recording each into the scoreboard."""
     symbols = list(watchlist())
     job_id = uuid.uuid4().hex[:12]
@@ -1016,14 +1055,24 @@ def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoin
 
     def worker() -> None:
         errors: list[dict] = []
+        last_scored: dict[str, dict] = {}
         for symbol in symbols:
             job["current"] = symbol
             try:
-                scoreboard.record(simulate_backtest(symbol, interval, model_name, samples, checkpoints))
+                scored = simulate_backtest(symbol, interval, model_name, samples, checkpoints,
+                                           gates=gates)
+                if record:
+                    scoreboard.record(scored)
+                last_scored[symbol] = {k: scored.get(k) for k in (
+                    "windows", "called", "hit_rate", "forecast_hit_rate", "base_rate",
+                    "pnl_per_contract", "avg_return_pct")}
             except Exception as exc:  # keep scoring the rest
                 errors.append({symbol: str(exc)[:160]})
             job["done"] += 1
-        job.update(status="done", current=None, errors=errors, result={"scored": len(scoreboard.ranked())})
+        job.update(status="done", current=None, errors=errors,
+                   results=last_scored,
+                   gates=gates or DEFAULT_GATES,
+                   result={"scored": len(scoreboard.ranked())})
 
     threading.Thread(target=worker, name="scoreboard", daemon=True).start()
     return job_id
@@ -1274,6 +1323,10 @@ class BacktestBody(BaseModel):
     model: str = "mini"
     samples: int = 3
     checkpoints: int = 12
+    # Optional entry-gate overrides, so a backtest can measure looser or tighter
+    # entries than the app's live signals. Omitted = the live gates.
+    gates: dict[str, Any] | None = None
+    record: bool = True  # False = score it here without touching the scoreboard
 
 
 class ScoreBody(BaseModel):
@@ -1281,6 +1334,8 @@ class ScoreBody(BaseModel):
     model: str = "mini"
     samples: int = 2
     windows: int = 8
+    gates: dict[str, Any] | None = None
+    record: bool = True
 
 
 class SettingsBody(BaseModel):
@@ -1327,7 +1382,8 @@ def scoreboard_run(body: ScoreBody):
         raise HTTPException(400, "Unsupported interval or model.")
     if not 1 <= body.samples <= 10 or not 1 <= body.windows <= 30:
         raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
-    return {"job": start_scoreboard_run(body.interval, body.model, body.samples, body.windows)}
+    return {"job": start_scoreboard_run(body.interval, body.model, body.samples, body.windows,
+                                        clean_gates(body.gates), body.record)}
 
 
 @app.post("/api/backtest")
@@ -1339,7 +1395,8 @@ def backtest_start(body: BacktestBody):
         raise HTTPException(400, "Unsupported interval or model.")
     if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 30:
         raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
-    return {"job": start_backtest(symbol, body.interval, body.model, body.samples, body.checkpoints)}
+    return {"job": start_backtest(symbol, body.interval, body.model, body.samples,
+                                  body.checkpoints, clean_gates(body.gates), body.record)}
 
 
 @app.get("/api/backtest/{job_id}")
