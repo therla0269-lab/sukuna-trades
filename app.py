@@ -971,7 +971,9 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
             continue
         try:
             fc = forecast_frame(known, symbol, interval, model_name, samples)
-            signal = build_signal_from(fc, gates, rule)
+            # "both" scores the same signal with each exit rule, so the two P&Ls are
+            # paired trade-for-trade (samples are drawn fresh on every run).
+            signal = build_signal_from(fc, gates, "hold" if rule == "both" else rule)
         except Exception:  # a window that fails simply is not scored
             continue
         engine = fc["engine"]
@@ -1044,6 +1046,40 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
                 "return_pct": round((exit_premium / entry_premium - 1) * 100, 1),
                 "exit_at": int(exit_ms // 1000),
             })
+
+            if rule == "both":
+                # The bracket twin of this same signal: 1.5x ATR stop, 2x ATR target.
+                twin = build_signal_from(fc, gates, "bracket")
+                b_stop, b_target = twin["stop"], twin["target"]
+                b_outcome = "expired"
+                b_exit_spot = float(future["close"].iloc[-1])
+                b_exit_ms = int(future["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
+                for _, bar in future.iterrows():
+                    hit = None
+                    if side == "CALL":
+                        if float(bar["low"]) <= b_stop:
+                            hit = "stop"
+                        elif float(bar["high"]) >= b_target:
+                            hit = "target"
+                    else:
+                        if float(bar["high"]) >= b_stop:
+                            hit = "stop"
+                        elif float(bar["low"]) <= b_target:
+                            hit = "target"
+                    if hit:
+                        b_outcome = hit
+                        b_exit_spot = float(b_stop if hit == "stop" else b_target)
+                        b_exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
+                        break
+                b_exit_premium = max(
+                    _option_value(b_exit_spot, strike, expiry_dt, b_exit_ms, vol, kind), 0.0)
+                row["bracket"] = {
+                    "outcome": b_outcome,
+                    "stop": round(b_stop, 4),
+                    "target": round(b_target, 4),
+                    "pnl": round((b_exit_premium - entry_premium) * 100, 2),
+                    "return_pct": round((b_exit_premium / entry_premium - 1) * 100, 1),
+                }
         trades.append(row)
         if on_step:
             on_step()
@@ -1061,12 +1097,35 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
     def avg(subset: list[dict], key: str):
         return round(sum(t[key] for t in subset) / len(subset), 2) if subset else None
 
+    dual = None
+    if rule == "both":
+        def side_totals(pairs: list[tuple[float, float]]) -> dict:
+            pnls = [p for p, _ in pairs]
+            rets = [r for _, r in pairs]
+            return {
+                "calls": len(pnls),
+                "pnl": round(sum(pnls), 2) if pnls else None,
+                "profitable": len([p for p in pnls if p > 0]),
+                "losing": len([p for p in pnls if p <= 0]),
+                "avg_return_pct": round(sum(rets) / len(rets), 1) if rets else None,
+                "best": round(max(pnls), 2) if pnls else None,
+                "worst": round(min(pnls), 2) if pnls else None,
+            }
+
+        dual = {
+            "hold": side_totals([(t["pnl"], t["return_pct"]) for t in called
+                                 if t.get("pnl") is not None]),
+            "bracket": side_totals([(t["bracket"]["pnl"], t["bracket"]["return_pct"])
+                                    for t in called if t.get("bracket")]),
+        }
+
     return {
         "symbol": symbol,
         "interval": interval,
         "model": model_name,
         "gates": gates or DEFAULT_GATES,
         "exit_rule": rule or exit_rule(interval),
+        "dual_exit": dual,
         "engine": engine or "unavailable",
         "windows": len(trades),
         "called": len(called),
@@ -1506,8 +1565,8 @@ def backtest_start(body: BacktestBody):
         raise HTTPException(400, "Add this ticker to your watchlist first.")
     if body.interval not in INTERVAL_MS or body.model not in MODELS:
         raise HTTPException(400, "Unsupported interval or model.")
-    if body.exit not in (None, "hold", "bracket"):
-        raise HTTPException(400, "exit must be 'hold' or 'bracket'.")
+    if body.exit not in (None, "hold", "bracket", "both"):
+        raise HTTPException(400, "exit must be 'hold', 'bracket' or 'both'.")
     if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 30:
         raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
     return {"job": start_backtest(symbol, body.interval, body.model, body.samples,
