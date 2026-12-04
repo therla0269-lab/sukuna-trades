@@ -271,7 +271,9 @@ section{animation:fade .18s ease}
       <h2 style="margin:0 0 6px;font-size:18px">How to read a signal</h2>
       <ul class="why">
         <li><b>CALL</b> means the model expects the price to rise — buy a call option. <b>PUT</b> means it expects a fall.</li>
-        <li><b>Confidence</b> combines how often the simulated paths finished higher with how big the move is against normal volatility.</li>
+        <li><b>Paths agreeing</b> is a count, not a probability: the model simulates 8 possible futures and this says how many of them finished on the called side.</li>
+        <li><b>Setup score</b> (0–100) ranks setups by blending path agreement with the size of the move against normal volatility. It is a ranking, not an odds figure.</li>
+        <li><b>Forecast size</b> ignores any forecast that sees less than a 1% move — measured over 240 hourly windows those were no better than a coin toss.</li>
         <li><b>Entry</b> is the price to buy near. <b>Target</b> is where the model expects the move to end. <b>Stop</b> is 1.5× the average candle range away.</li>
         <li><b>Contract + expiry</b> picks the nearest sensible strike and the first Friday after the forecast window ends.</li>
         <li><b>Enter by / Exit by</b> are the exact dates and times the forecast covers. After that, run a fresh scan.</li>
@@ -406,7 +408,9 @@ function renderHero(item){
   const cls = item.action === 'CALL' ? 'call' : item.action === 'PUT' ? 'put' : 'wait';
   const label = item.action === 'WAIT' ? 'NO TRADE' : item.action;
   const fit = item.option ? contractsFor(item.option) : null;
-  const conf = item.action === 'WAIT' ? 'Waiting for a clearer setup' : item.confidence + '% confidence';
+  const conf = item.action === 'WAIT'
+    ? `Waiting — ${item.paths_agree || 0} of ${item.paths_total || 0} paths lean ${item.expected_change_pct >= 0 ? 'up' : 'down'}`
+    : `${item.paths_agree} of ${item.paths_total} simulated paths agree`;
   $('#hero').innerHTML = `
   <article class="card hero ${cls}">
     <div class="hero-top">
@@ -473,7 +477,7 @@ function renderSummary(d){
       <span class="conf">${s.engine}</span>
     </div>
     <h2 style="font-size:17px;margin:0">${esc(s.symbol)} forecast: ${pct(move)} to $${money(d.forecast[d.forecast.length-1].close)}</h2>
-    <p class="note" style="margin-bottom:0">${s.horizon_label} · ${(s.prob_up*100).toFixed(0)}% of paths higher · likely finish ${money(s.band_lo)}–${money(s.band_hi)}</p>
+    <p class="note" style="margin-bottom:0">${s.horizon_label} · ${Math.round(s.prob_up*s.samples)} of ${s.samples} paths higher · likely finish ${money(s.band_lo)}–${money(s.band_hi)}</p>
     <ul class="why">${s.rationale.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
   </div>`;
 }
@@ -555,7 +559,7 @@ async function openSymbol(symbol){
   $('#predTable').innerHTML = '';
   $('#predCount').textContent = '';
   try{
-    const q = new URLSearchParams({symbol, interval:state.interval, samples:5});
+    const q = new URLSearchParams({symbol, interval:state.interval, samples:8});
     const r = await fetch('/api/forecast?' + q);
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || 'Request failed');
@@ -575,7 +579,7 @@ async function load(){
   btn.classList.add('busy'); btn.disabled = true;
   $('#meta').textContent = `Scanning ${wlState.count || 'your'} stocks… this runs the model on each one.`;
   try{
-    const q = new URLSearchParams({interval:state.interval, samples:5, limit:0});
+    const q = new URLSearchParams({interval:state.interval, samples:8, limit:0});
     const sr = await fetch('/api/scan?' + q, {method:'POST'});
     const sj = await sr.json();
     if(!sr.ok) throw new Error(sj.detail || 'Request failed');

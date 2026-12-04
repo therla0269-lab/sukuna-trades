@@ -665,6 +665,7 @@ DEFAULT_GATES: dict[str, Any] = {
     "min_confidence": 70.0,  # blended agreement + expected-move score (0-100)
     "min_agreement": 0.70,   # share of simulated paths finishing in the same direction
     "min_move_pct": 0.50,    # expected % move across the whole forecast horizon
+    "min_abs_move": 0.0,     # ignore forecasts smaller than this in either direction
     "min_edge": 0.35,        # expected move divided by a normal horizon-sized move
     "min_rr": 1.30,          # reward-to-risk at the 1.5x ATR stop
     "require_trend": True,   # only take trades in the direction of the 20/50 EMA trend
@@ -679,6 +680,9 @@ GATE_PROFILES: dict[str, dict] = {
         "min_confidence": 66.0,
         "min_agreement": 0.60,
         "min_move_pct": 0.20,
+        # Measured over 240 hourly windows: forecasts that saw less than a 1% move
+        # were no better than a coin toss, so they are ignored (53% vs 48% direction).
+        "min_abs_move": 1.0,
         "min_edge": 0.12,
         "require_trend": False,
     },
@@ -686,6 +690,7 @@ GATE_PROFILES: dict[str, dict] = {
         "min_confidence": 64.0,
         "min_agreement": 0.55,
         "min_move_pct": 0.15,
+        "min_abs_move": 1.0,
         "min_edge": 0.10,
         "require_trend": True,
     },
@@ -700,6 +705,7 @@ _GATE_BOUNDS = {
     "min_confidence": (0.0, 100.0),
     "min_agreement": (0.0, 1.0),
     "min_move_pct": (0.0, 50.0),
+    "min_abs_move": (0.0, 50.0),
     "min_edge": (0.0, 10.0),
     "min_rr": (0.0, 20.0),
 }
@@ -759,6 +765,8 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
         side = None
 
     want = "down" if side == "PUT" else "up"
+    # A forecast too small to trade is ignored whichever way it leans.
+    size_ok = abs(exp_ret) >= g["min_abs_move"]
     if side == "PUT":
         confidence, agreement = bear, 1 - prob_up
         move_ok, edge_ok, trend_ok = (
@@ -774,6 +782,11 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
             (trend == want) if g["require_trend"] else True,
         )
 
+    # How many of the simulated paths finished on the called side. This is what the
+    # app shows; it is a count of agreeing paths, not a probability of being right.
+    paths_total = int(fc.get("samples") or 0)
+    paths_agree = int(round(agreement * paths_total)) if paths_total else 0
+
     atr_abs = atr / 100 * last
     if side == "CALL":
         entry, stop = last, last - 1.5 * atr_abs
@@ -788,12 +801,14 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
     rr = abs(target - entry) / risk if risk else 0.0
 
     checks = [
-        {"label": "Setup strength", "value": f"{confidence:.0f}", "need": f"{g['min_confidence']:g}+",
+        {"label": "Setup score", "value": f"{confidence:.0f} / 100", "need": f"{g['min_confidence']:g}+",
          "pass": confidence >= g["min_confidence"]},
-        {"label": "Paths agreeing", "value": f"{agreement * 100:.0f}%",
-         "need": f"{g['min_agreement'] * 100:.0f}%+", "pass": agreement >= g["min_agreement"]},
+        {"label": "Paths agreeing", "value": f"{paths_agree} of {paths_total}",
+         "need": f"{g['min_agreement'] * paths_total:.0f}+", "pass": agreement >= g["min_agreement"]},
         {"label": "Expected move", "value": f"{exp_ret:+.2f}%", "need": f"{g['min_move_pct']:.1f}%+",
          "pass": move_ok},
+        {"label": "Forecast size", "value": f"{abs(exp_ret):.2f}%",
+         "need": f"{g['min_abs_move']:.1f}%+", "pass": size_ok},
         {"label": "Edge vs noise", "value": f"{edge:+.2f}×", "need": f"{g['min_edge']:.2f}×+",
          "pass": edge_ok},
         {"label": "Trend", "value": trend, "need": "down" if side == "PUT" else "up",
@@ -823,7 +838,8 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
     rationale = [
         f"Model sees {exp_ret:+.2f}% over the next {PRED_LEN} {INTERVAL_LABEL[interval]} candles "
         f"(close {end['close']:,.2f}).",
-        f"{prob_up * 100:.0f}% of simulated paths finished above the current price.",
+        f"{paths_agree} of {paths_total} simulated paths finished on the called side "
+        f"({agreement * 100:.0f}% of the paths, {paths_total - paths_agree} against).",
         f"Trend is {trend}; volatility is {atr:.2f}% per candle.",
         f"Likely final close lands between {band['lo']:,.2f} and {band['hi']:,.2f}.",
     ]
@@ -835,6 +851,8 @@ def build_signal_from(fc: dict, gates: dict | None = None) -> dict:
         "change_pct": fc["change_pct"],
         "action": action,
         "confidence": round(confidence) if action != "WAIT" else round(max(bull, bear)),
+        "paths_agree": paths_agree,
+        "paths_total": paths_total,
         "checks": checks,
         "entry": entry,
         "target": target,
@@ -1117,7 +1135,7 @@ def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoin
 # What the background alert watcher runs. Override with environment variables.
 ALERT_INTERVAL = os.environ.get("ALERT_INTERVAL", "1h")
 ALERT_MODEL = os.environ.get("ALERT_MODEL", "mini")
-ALERT_SAMPLES = int(os.environ.get("ALERT_SAMPLES", "3"))
+ALERT_SAMPLES = int(os.environ.get("ALERT_SAMPLES", "8"))
 ALERT_LIMIT = int(os.environ.get("ALERT_LIMIT", "0"))  # 0 = every ticker in the watchlist
 
 
@@ -1299,7 +1317,7 @@ if ACCESS_TOKEN:
 def signals(
     interval: str = Query("1h"),
     model: str = Query("mini"),
-    samples: int = Query(5, ge=1, le=10),
+    samples: int = Query(8, ge=1, le=12),
     limit: int = Query(0, ge=0, le=MAX_WATCHLIST),  # 0 = the whole watchlist
 ):
     if interval not in INTERVAL_MS or model not in MODELS:
@@ -1311,7 +1329,7 @@ def signals(
 def scan_start(
     interval: str = Query("1h"),
     model: str = Query("mini"),
-    samples: int = Query(5, ge=1, le=10),
+    samples: int = Query(8, ge=1, le=12),
     limit: int = Query(0, ge=0, le=MAX_WATCHLIST),
 ):
     if interval not in INTERVAL_MS or model not in MODELS:
@@ -1333,7 +1351,7 @@ def forecast(
     symbol: str = Query("NVDA"),
     interval: str = Query("1h"),
     model: str = Query("mini"),
-    samples: int = Query(5, ge=1, le=10),
+    samples: int = Query(8, ge=1, le=12),
 ):
     if symbol not in watchlist():
         raise HTTPException(400, "Add this ticker to your watchlist first.")

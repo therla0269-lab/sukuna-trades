@@ -192,6 +192,8 @@ def new_alerts(items: list[dict], previous: dict[str, str]) -> list[dict]:
                 "name": item.get("name", item["symbol"]),
                 "action": action,
                 "confidence": item.get("confidence", 0),
+                "paths_agree": item.get("paths_agree"),
+                "paths_total": item.get("paths_total"),
                 "entry": item.get("entry"),
                 "target": item.get("target"),
                 "stop": item.get("stop"),
@@ -212,7 +214,9 @@ def new_alerts(items: list[dict], previous: dict[str, str]) -> list[dict]:
 def build_payload(alerts: list[dict]) -> dict:
     first = alerts[0]
     if len(alerts) == 1:
-        title = f"{first['action']} {first['symbol']} · {first['confidence']}%"
+        agreed = (f"{first['paths_agree']}/{first['paths_total']} paths agree"
+                  if first.get("paths_total") else f"setup score {first['confidence']}")
+        title = f"{first['action']} {first['symbol']} · {agreed}"
         body = (
             f"Entry {first['entry']:.2f} → target {first['target']:.2f}, "
             f"stop {first['stop']:.2f}. {first['contract']}."

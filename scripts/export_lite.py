@@ -10,21 +10,24 @@ onnxruntime + numpy + pandas, which is what lets it run in 512 MB.
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "Kronos"))
+sys.path.insert(0, os.environ.get("KRONOS_SRC", str(ROOT / "Kronos")))
 
 from model import Kronos, KronosTokenizer  # noqa: E402
 
-OUT = ROOT / "lite"
+# Defaults export Kronos-mini; the env vars let the same script build a second
+# engine (e.g. Kronos-small) into its own directory for a side-by-side test.
+OUT = Path(os.environ.get("LITE_OUT", str(ROOT / "lite")))
 OUT.mkdir(exist_ok=True)
 
-MODEL_REPO = "NeoQuasar/Kronos-mini"
-TOKENIZER_REPO = "NeoQuasar/Kronos-Tokenizer-2k"
+MODEL_REPO = os.environ.get("LITE_MODEL_REPO", "NeoQuasar/Kronos-mini")
+TOKENIZER_REPO = os.environ.get("LITE_TOKENIZER_REPO", "NeoQuasar/Kronos-Tokenizer-2k")
 TRACE_LEN = 48
 
 
