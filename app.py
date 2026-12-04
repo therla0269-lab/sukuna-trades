@@ -51,8 +51,10 @@ LOOKBACK = max(64, int(os.environ.get("LOOKBACK", "512")))
 INTERVAL_MS = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "1d": 86_400_000}
 RANGES = {"5m": "5d", "15m": "1mo", "1h": "6mo", "1d": "2y"}
 # A backtest may look further back than one forecast window, so it can score more
-# independent windows. Each forecast still sees only LOOKBACK candles.
-BACKTEST_BARS = max(256, int(os.environ.get("BACKTEST_BARS", "1000")))
+# independent windows. Each forecast still sees only LOOKBACK candles, and Yahoo
+# serves far more history than a live scan needs.
+BACKTEST_RANGE = {"1d": "10y", "1h": "730d"}
+BACKTEST_BARS = max(256, int(os.environ.get("BACKTEST_BARS", "2048")))
 # Most sample paths decoded in one batched graph pass. Each extra path adds to the
 # peak memory of the ONNX run, and the free host has 512 MB in total.
 LITE_BATCH = max(1, int(os.environ.get("LITE_BATCH", "4")))
@@ -224,11 +226,12 @@ def _throttle() -> None:
         _last_call = _time.time()
 
 
-def fetch_candles(symbol: str, interval: str, limit: int) -> pd.DataFrame:
+def fetch_candles(symbol: str, interval: str, limit: int,
+                  span: str | None = None) -> pd.DataFrame:
     """Closed candles for a ticker from Yahoo Finance (no API key needed)."""
     last_err: Exception | None = None
     payload = None
-    params = {"interval": interval, "range": RANGES[interval], "includePrePost": "false"}
+    params = {"interval": interval, "range": span or RANGES[interval], "includePrePost": "false"}
     for attempt in range(3):
         for host in YAHOO_HOSTS:
             try:
@@ -955,8 +958,11 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
     # Intraday history can go deeper than one forecast window; daily is capped by
     # how much history Yahoo serves. Either way each forecast is fed LOOKBACK bars.
     context = min(MODELS[model_name][2], LOOKBACK)
-    history = context if interval == "1d" else max(context, BACKTEST_BARS)
-    df = fetch_candles(symbol, interval, min(history, context * 4))
+    # Reach back as far as the backtest window budget allows (each forecast still
+    # only sees `context` candles), fetching a longer Yahoo range when needed.
+    history = max(context, BACKTEST_BARS)
+    df = fetch_candles(symbol, interval, min(history, context * 4),
+                       span=BACKTEST_RANGE.get(interval))
     min_history = 120
     usable = max(1, (len(df) - min_history) // PRED_LEN - 1)
     windows = max(1, min(checkpoints, usable))
@@ -1567,8 +1573,8 @@ def backtest_start(body: BacktestBody):
         raise HTTPException(400, "Unsupported interval or model.")
     if body.exit not in (None, "hold", "bracket", "both"):
         raise HTTPException(400, "exit must be 'hold', 'bracket' or 'both'.")
-    if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 30:
-        raise HTTPException(400, "Use 1-10 samples and 1-30 windows.")
+    if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 100:
+        raise HTTPException(400, "Use 1-10 samples and 1-100 windows.")
     return {"job": start_backtest(symbol, body.interval, body.model, body.samples,
                                   body.checkpoints, clean_gates(body.gates, body.interval),
                                   body.record, rule=body.exit)}
