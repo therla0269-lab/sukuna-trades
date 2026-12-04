@@ -971,7 +971,9 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
 
     for k in range(windows):
         end = len(df) - PRED_LEN * (windows - k)
-        known = df.iloc[:end].reset_index(drop=True)
+        # Feed the model only its live context window, never the whole 10-year
+        # history: a 2,000-candle input overruns the free host's memory.
+        known = df.iloc[:end].tail(context).reset_index(drop=True)
         future = df.iloc[end:end + PRED_LEN].reset_index(drop=True)
         if len(known) < min_history or len(future) < PRED_LEN:
             continue
