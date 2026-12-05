@@ -1094,7 +1094,14 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
 
             # Risk per contract: what a stop-out costs on the bracket and the trail,
             # and the whole premium on a hold (no stop, so the premium is the max loss).
-            stop_premium = premium_at(b_stop, entry_ms + INTERVAL_MS[interval])
+            # Price the stop at the candle that first reaches it, since the option
+            # keeps losing time value until then.
+            stop_when = horizon_ms
+            for ms, hi, lo in bars:
+                if (side == "CALL" and lo <= b_stop) or (side == "PUT" and hi >= b_stop):
+                    stop_when = ms + INTERVAL_MS[interval]
+                    break
+            stop_premium = premium_at(b_stop, stop_when)
             risk_bracket = max((entry_premium - stop_premium) * 100, 1.0)
             risk_hold = max(entry_premium * 100, 1.0)
 
