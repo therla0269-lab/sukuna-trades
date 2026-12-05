@@ -247,7 +247,7 @@ section{animation:fade .18s ease}
       <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle. Daily windows now hold to the end of the horizon (no stop or target), because that was the only exit rule that made money on daily history.</p>
       <div class="chiprow" id="btSymbols" style="padding:6px 0 12px;max-width:none"></div>
       <button class="tap" id="btRun">Run backtest</button>
-      <p class="note" id="btStatus" style="margin-bottom:0">Pick a ticker, then run. Twelve windows takes about a minute on CPU.</p>
+      <p class="note" id="btStatus" style="margin-bottom:0">Pick a ticker, then run. Forty windows takes a few minutes on CPU.</p>
     </div>
     <div id="btResult"></div>
   </section>
@@ -865,7 +865,7 @@ async function startBacktest(){
   clearTimeout(bt.timer);
   try{
     const r = await fetch('/api/backtest', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({symbol, interval: state.interval, samples: 3, checkpoints: 12})});
+      body: JSON.stringify({symbol, interval: state.interval, samples: 3, checkpoints: 40})});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || 'could not start the backtest');
     bt.job = d.job;
