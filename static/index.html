@@ -244,7 +244,7 @@ section{animation:fade .18s ease}
 
     <div class="card">
       <h2 style="margin:0 0 6px;font-size:18px">Was it right?</h2>
-      <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle. Daily windows now hold to the end of the horizon (no stop or target), because that was the only exit rule that made money on daily history.</p>
+      <p class="note" style="margin-top:0">Replays past windows on the timeframe picked at the top: what the app would have called then, and what the price actually did over the following 24 candles. A stop counts before a target inside the same candle. Daily windows hold to the end of the horizon (no stop or target), because that was the only exit rule that made money on daily history — and every run also scores the same signals with a stop-and-target bracket and a trailing stop, so you can compare the three in one go.</p>
       <div class="chiprow" id="btSymbols" style="padding:6px 0 12px;max-width:none"></div>
       <button class="tap" id="btRun">Run backtest</button>
       <p class="note" id="btStatus" style="margin-bottom:0">Pick a ticker, then run. Forty windows takes a few minutes on CPU.</p>
@@ -865,7 +865,7 @@ async function startBacktest(){
   clearTimeout(bt.timer);
   try{
     const r = await fetch('/api/backtest', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({symbol, interval: state.interval, samples: 3, checkpoints: 40})});
+      body: JSON.stringify({symbol, interval: state.interval, samples: 3, checkpoints: 40, exit: 'all'})});
     const d = await r.json();
     if(!r.ok) throw new Error(d.detail || 'could not start the backtest');
     bt.job = d.job;
@@ -939,6 +939,7 @@ function renderBacktest(r){
     <p class="note" style="margin:14px 0 0">Each window covers ${r.horizon_candles} ${esc(r.interval)} candles and is scored on the real close. "Raw forecast right" ignores the gates and asks whether the model's own direction was correct — the gap between it and "Calls right" is what the filters did for you.</p>
     <p class="note" style="margin:6px 0 0">P&amp;L buys one contract per signal at the app's own premium estimate and marks it again at the exit (target, stop or close), holding implied vol fixed. No commissions or slippage, so treat it as an estimate — a right direction can still lose money when the stop is hit first.</p>
   </article>
+  ${exitCompare(r)}
   <div class="card" style="padding:14px 16px 6px">
     <div class="sectionhead" style="margin:0 0 4px"><h3>Window by window</h3><small>oldest first</small></div>
     <table class="pred" id="btTable"></table>
@@ -952,6 +953,33 @@ function renderBacktest(r){
       <td class="band ${t.pnl == null ? 'muted' : t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : 'muted'}">${cash(t.pnl)}</td>
     </tr>`).join('');
   $('#btTable').innerHTML = `<tr><th>Date</th><th>Call</th><th>Result</th><th>Move</th><th>Outcome</th><th>P&amp;L</th></tr>${rows}`;
+}
+
+function exitCompare(r){
+  const dx = r.dual_exit;
+  if(!dx) return '';
+  const cashCell = v => `<td class="band ${v == null ? 'muted' : v > 0 ? 'up' : v < 0 ? 'down' : 'muted'}">${v == null ? '—' : (v > 0 ? '+$' : v < 0 ? '−$' : '$') + Math.abs(v).toFixed(0)}</td>`;
+  const labels = [['hold','Hold to horizon'],['bracket','Stop + target'],['trail','Trailing stop']];
+  const table = cols => `<table class="pred">
+      <tr><th>Exit</th><th>Total</th><th>Median trade</th><th>Best trade share</th><th>Without best</th></tr>
+      ${labels.map(([k, label]) => {
+        const s = dx[k];
+        if(!s) return '';
+        const share = s[cols.share];
+        return `<tr><td>${label}</td>${cashCell(s[cols.total])}${cashCell(s[cols.median])}
+          <td class="band">${share == null ? '—' : share.toFixed(0) + '%'}</td>${cashCell(s[cols.ex])}</tr>`;
+      }).join('')}
+    </table>`;
+  const one = {total:'pnl', median:'median_pnl', share:'best_share_pct', ex:'ex_best_pnl'};
+  const risk = {total:'risk_pnl', median:'risk_median_pnl', share:'risk_best_share_pct', ex:'risk_ex_best_pnl'};
+  const riskUsd = Math.round(r.risk_usd || 500);
+  return `<div class="card" style="padding:14px 16px 8px">
+    <div class="sectionhead" style="margin:0 0 6px"><h3>Same trades, three exits</h3><small>one contract per signal</small></div>
+    ${table(one)}
+    <div class="sectionhead" style="margin:12px 0 6px"><h3>Sized to risk $${riskUsd} a trade</h3><small>a stop-out loses about that</small></div>
+    ${table(risk)}
+    <p class="note" style="margin:10px 0 0">“Best trade share” is how much of the total the single best trade decided, and “Without best” is the total with it removed. A high share means one lucky trade; a low share means the edge is spread across the trades. The trailing stop opens at the same 1.5× ATR stop as the bracket and then only follows the best price, with no target. Risk-sized rows buy as many (fractional) contracts as it takes for a stop-out to cost about $${riskUsd}; on a hold, where the premium is the whole risk, that means the contract cost is the stake.</p>
+  </div>`;
 }
 
 $('#btRun').addEventListener('click', startBacktest);

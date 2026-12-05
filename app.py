@@ -823,10 +823,11 @@ def build_signal_from(fc: dict, gates: dict | None = None,
     rule = rule or exit_rule(interval)
     atr_abs = atr / 100 * last
     entry = last
-    if rule == "hold":
-        # Leave the trade alone until the forecast window ends: no stop, no target.
+    if rule in ("hold", "trail"):
+        # Hold: leave the trade alone until the forecast window ends.
+        # Trail: no fixed target either; the stop follows the best price 1.5 ATR behind.
         stop = None
-        target = end["close"]
+        target = end["close"] if rule == "hold" else None
         rr = None
     elif side == "CALL":
         stop = last - 1.5 * atr_abs
@@ -854,10 +855,11 @@ def build_signal_from(fc: dict, gates: dict | None = None,
         {"label": "Trend", "value": trend, "need": "down" if side == "PUT" else "up",
          "pass": trend_ok},
     ]
-    if rule == "hold":
-        # Nothing to reward/risk against a stop that does not exist; the exit is the
-        # end of the forecast window, so the trade always runs its full horizon.
-        checks.append({"label": "Exit rule", "value": "hold to horizon", "need": "no stop",
+    if rule in ("hold", "trail"):
+        # Nothing to reward/risk against a fixed target: hold runs to the horizon,
+        # and a trailing stop has no target at all.
+        label = "hold to horizon" if rule == "hold" else "trail 1.5x ATR"
+        checks.append({"label": "Exit rule", "value": label, "need": "no target",
                        "pass": True})
     else:
         checks.append({"label": "Reward / risk", "value": f"{rr:.1f}×", "need": f"{g['min_rr']:.1f}×+",
@@ -882,6 +884,9 @@ def build_signal_from(fc: dict, gates: dict | None = None,
         if rule == "hold":
             plan += (f" Hold to the end of the horizon (about {_human_period(minutes)}); "
                      "no stop and no target.")
+        elif rule == "trail":
+            plan += (" Trail a stop 1.5x the average candle range behind the best price; "
+                     "no target.")
         option = estimate_option(last, strike, expiry, interval, fc, action)
 
     rationale = [
@@ -896,6 +901,11 @@ def build_signal_from(fc: dict, gates: dict | None = None,
         rationale.append(
             "Exit: hold to the end of the horizon, no stop or target — on daily history "
             "that was the only exit rule that made money."
+        )
+    elif rule == "trail":
+        rationale.append(
+            "Exit: 1.5x ATR trailing stop, no target, so a winner is given room but "
+            "a reversal gives the gain back to that stop."
         )
 
     return {
@@ -948,7 +958,7 @@ _current_scan: dict[str, str | None] = {"id": None}
 
 def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
                       checkpoints: int, on_step=None, gates: dict | None = None,
-                      rule: str | None = None) -> dict:
+                      rule: str | None = None, risk_usd: float = 500.0) -> dict:
     """Replay history: what would the app have called, and was it right?
 
     Each window ends where the forecast window before it stopped, so the windows are
@@ -1003,29 +1013,6 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         }
         if signal["action"] in ("CALL", "PUT"):
             side = signal["action"]
-            held = signal.get("exit_rule") == "hold"
-            outcome = "horizon" if held else "expired"
-            exit_spot = float(future["close"].iloc[-1])
-            exit_ms = int(future["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
-            if not held:
-                for _, bar in future.iterrows():
-                    hit = None
-                    if side == "CALL":
-                        if float(bar["low"]) <= signal["stop"]:
-                            hit = "stop"
-                        elif float(bar["high"]) >= signal["target"]:
-                            hit = "target"
-                    else:
-                        if float(bar["high"]) >= signal["stop"]:
-                            hit = "stop"
-                        elif float(bar["low"]) <= signal["target"]:
-                            hit = "target"
-                    if hit:
-                        outcome = hit
-                        exit_spot = float(signal["stop"] if hit == "stop" else signal["target"])
-                        exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
-                        break
-            row["outcome"] = outcome
             row["correct"] = actual_move > 0 if side == "CALL" else actual_move < 0
 
             # Cash result of the suggested contract, priced with the same
@@ -1036,58 +1023,127 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
             expiry_dt = _entry_expiry(entry_ms, interval)
             kind = "C" if side == "CALL" else "P"
             entry_premium = max(_option_value(entry, strike, expiry_dt, entry_ms, vol, kind), 0.01)
-            exit_premium = max(_option_value(exit_spot, strike, expiry_dt, exit_ms, vol, kind), 0.0)
             # Greeks of the contract as it was entered, so a row can show what the
             # exposure and the daily time cost looked like when the trade was taken.
             years = max((expiry_dt - datetime.fromtimestamp(entry_ms / 1000, tz=timezone.utc)).total_seconds(), 0.0) / (365 * 86400)
             g_delta, g_theta = option_greeks(entry, strike, years, RISK_FREE_RATE, vol, kind)
+
+            atr_abs = entry * float(fc["atr_pct"]) / 100
+            end_close = float(fc["forecast"][-1]["close"])
+            bars = [(int(b["open_ms"]), float(b["high"]), float(b["low"]))
+                    for _, b in future.iterrows()]
+            horizon_spot = float(future["close"].iloc[-1])
+            horizon_ms = bars[-1][0] + INTERVAL_MS[interval]
+
+            def walk(stop: float | None, target: float | None):
+                """First stop or target inside the window, else the horizon close.
+
+                Inside one candle the stop is checked first, which is the
+                conservative order when a bar covers both levels.
+                """
+                spot, when, outcome = horizon_spot, horizon_ms, "expired"
+                for ms, hi, lo in bars:
+                    hit = None
+                    if side == "CALL":
+                        if stop is not None and lo <= stop:
+                            hit = "stop"
+                        elif target is not None and hi >= target:
+                            hit = "target"
+                    else:
+                        if stop is not None and hi >= stop:
+                            hit = "stop"
+                        elif target is not None and lo <= target:
+                            hit = "target"
+                    if hit:
+                        spot = stop if hit == "stop" else target
+                        when, outcome = ms + INTERVAL_MS[interval], hit
+                        break
+                return float(spot), when, outcome
+
+            # Three exits, all scored on this one signal:
+            #   hold    - untouched to the 24-candle horizon, no stop, no target
+            #   bracket - the live intraday rule: 1.5x ATR stop, 2x ATR target
+            #   trail   - same opening stop, then it only follows the best price
+            if side == "CALL":
+                b_stop = entry - 1.5 * atr_abs
+                b_target = max(end_close, entry + 2.0 * atr_abs)
+            else:
+                b_stop = entry + 1.5 * atr_abs
+                b_target = min(end_close, entry - 2.0 * atr_abs)
+
+            hold_exit = (horizon_spot, horizon_ms, "horizon")
+            bracket_exit = walk(b_stop, b_target)
+
+            trail = b_stop
+            tr_spot, tr_ms, tr_out = horizon_spot, horizon_ms, "expired"
+            for ms, hi, lo in bars:
+                if side == "CALL":
+                    if lo <= trail:
+                        tr_spot, tr_ms, tr_out = trail, ms + INTERVAL_MS[interval], "trail"
+                        break
+                    trail = max(trail, hi - 1.5 * atr_abs)
+                else:
+                    if hi >= trail:
+                        tr_spot, tr_ms, tr_out = trail, ms + INTERVAL_MS[interval], "trail"
+                        break
+                    trail = min(trail, lo + 1.5 * atr_abs)
+            trail_exit = (tr_spot, tr_ms, tr_out)
+
+            def premium_at(spot: float, when: int) -> float:
+                return max(_option_value(spot, strike, expiry_dt, when, vol, kind), 0.0)
+
+            # Risk per contract: what a stop-out costs on the bracket and the trail,
+            # and the whole premium on a hold (no stop, so the premium is the max loss).
+            stop_premium = premium_at(b_stop, entry_ms + INTERVAL_MS[interval])
+            risk_bracket = max((entry_premium - stop_premium) * 100, 1.0)
+            risk_hold = max(entry_premium * 100, 1.0)
+
+            exits: dict[str, dict] = {}
+            for label, (spot, when, outcome), risk_per in (
+                ("hold", hold_exit, risk_hold),
+                ("bracket", bracket_exit, risk_bracket),
+                ("trail", trail_exit, risk_bracket),
+            ):
+                exit_premium = premium_at(spot, when)
+                pnl = round((exit_premium - entry_premium) * 100, 2)
+                contracts = risk_usd / risk_per
+                exits[label] = {
+                    "outcome": outcome,
+                    "exit": round(spot, 4),
+                    "exit_ms": int(when),
+                    "exit_premium": round(exit_premium, 2),
+                    "pnl": pnl,
+                    "return_pct": round((exit_premium / entry_premium - 1) * 100, 1),
+                    "contracts": round(contracts, 3),
+                    # Fractional contracts, sized so a stop-out loses about risk_usd.
+                    "risk_pnl": round(pnl * contracts, 2),
+                }
+
+            # The headline numbers follow whichever exit was asked for; when the
+            # report compares exits, hold is the headline and the others ride along.
+            base_label = exit_rule(interval) if rule in (None, "both", "all") else rule
+            base = exits[base_label]
             row.update({
+                "outcome": base["outcome"],
                 "delta": round(g_delta, 3),
                 "theta_contract": round(g_theta * 100, 2),
                 "strike": strike,
                 "expiry": expiry_dt.date().isoformat(),
                 "iv_pct": round(vol * 100),
                 "entry_premium": round(entry_premium, 2),
-                "exit_premium": round(exit_premium, 2),
+                "exit_premium": base["exit_premium"],
                 "contract_cost": round(entry_premium * 100, 2),
-                "pnl": round((exit_premium - entry_premium) * 100, 2),
-                "return_pct": round((exit_premium / entry_premium - 1) * 100, 1),
-                "exit_at": int(exit_ms // 1000),
+                "pnl": base["pnl"],
+                "return_pct": base["return_pct"],
+                "exit_at": int(base["exit_ms"] // 1000),
+                "exits": exits,
+                "bracket": {"outcome": exits["bracket"]["outcome"],
+                            "stop": round(b_stop, 4), "target": round(b_target, 4),
+                            "pnl": exits["bracket"]["pnl"],
+                            "return_pct": exits["bracket"]["return_pct"]},
+                "trail_outcome": exits["trail"]["outcome"],
+                "trail_pnl": exits["trail"]["pnl"],
             })
-
-            if rule == "both":
-                # The bracket twin of this same signal: 1.5x ATR stop, 2x ATR target.
-                twin = build_signal_from(fc, gates, "bracket")
-                b_stop, b_target = twin["stop"], twin["target"]
-                b_outcome = "expired"
-                b_exit_spot = float(future["close"].iloc[-1])
-                b_exit_ms = int(future["open_ms"].iloc[-1]) + INTERVAL_MS[interval]
-                for _, bar in future.iterrows():
-                    hit = None
-                    if side == "CALL":
-                        if float(bar["low"]) <= b_stop:
-                            hit = "stop"
-                        elif float(bar["high"]) >= b_target:
-                            hit = "target"
-                    else:
-                        if float(bar["high"]) >= b_stop:
-                            hit = "stop"
-                        elif float(bar["low"]) <= b_target:
-                            hit = "target"
-                    if hit:
-                        b_outcome = hit
-                        b_exit_spot = float(b_stop if hit == "stop" else b_target)
-                        b_exit_ms = int(bar["open_ms"]) + INTERVAL_MS[interval]
-                        break
-                b_exit_premium = max(
-                    _option_value(b_exit_spot, strike, expiry_dt, b_exit_ms, vol, kind), 0.0)
-                row["bracket"] = {
-                    "outcome": b_outcome,
-                    "stop": round(b_stop, 4),
-                    "target": round(b_target, 4),
-                    "pnl": round((b_exit_premium - entry_premium) * 100, 2),
-                    "return_pct": round((b_exit_premium / entry_premium - 1) * 100, 1),
-                }
         trades.append(row)
         if on_step:
             on_step()
@@ -1106,26 +1162,47 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         return round(sum(t[key] for t in subset) / len(subset), 2) if subset else None
 
     dual = None
-    if rule == "both":
-        def side_totals(pairs: list[tuple[float, float]]) -> dict:
-            pnls = [p for p, _ in pairs]
-            rets = [r for _, r in pairs]
+    if rule in ("both", "all"):
+        def median(values: list[float]) -> float:
+            ordered = sorted(values)
+            n = len(ordered)
+            if not n:
+                return 0.0
+            mid = n // 2
+            return ordered[mid] if n % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+        def side_totals(rows_: list[dict], label: str) -> dict:
+            pnls = [t["exits"][label]["pnl"] for t in rows_]
+            rets = [t["exits"][label]["return_pct"] for t in rows_]
+            risk = [t["exits"][label]["risk_pnl"] for t in rows_]
+            total = round(sum(pnls), 2) if pnls else None
+            best = max(pnls) if pnls else None
+            top = sorted(pnls, reverse=True)
+            rtotal = round(sum(risk), 2) if risk else None
+            rbest = max(risk) if risk else None
             return {
                 "calls": len(pnls),
-                "pnl": round(sum(pnls), 2) if pnls else None,
+                "pnl": total,
                 "profitable": len([p for p in pnls if p > 0]),
                 "losing": len([p for p in pnls if p <= 0]),
                 "avg_return_pct": round(sum(rets) / len(rets), 1) if rets else None,
-                "best": round(max(pnls), 2) if pnls else None,
+                "median_pnl": round(median(pnls), 2) if pnls else None,
+                "best": round(best, 2) if best is not None else None,
                 "worst": round(min(pnls), 2) if pnls else None,
+                # How much of the total one trade decided.
+                "best_share_pct": round(100 * best / total, 1) if best and total and total > 0 else None,
+                "ex_best_pnl": round(total - best, 2) if total is not None else None,
+                "top3_share_pct": round(100 * sum(top[:3]) / total, 1) if total and total > 0 else None,
+                # Same trades sized so a stop-out costs about risk_usd.
+                "risk_pnl": rtotal,
+                "risk_median_pnl": round(median(risk), 2) if risk else None,
+                "risk_best": round(rbest, 2) if rbest is not None else None,
+                "risk_ex_best_pnl": round(rtotal - rbest, 2) if rtotal is not None else None,
+                "risk_best_share_pct": round(100 * rbest / rtotal, 1) if rbest and rtotal and rtotal > 0 else None,
             }
 
-        dual = {
-            "hold": side_totals([(t["pnl"], t["return_pct"]) for t in called
-                                 if t.get("pnl") is not None]),
-            "bracket": side_totals([(t["bracket"]["pnl"], t["bracket"]["return_pct"])
-                                    for t in called if t.get("bracket")]),
-        }
+        scored = [t for t in called if t.get("exits")]
+        dual = {label: side_totals(scored, label) for label in ("hold", "bracket", "trail")}
 
     return {
         "symbol": symbol,
@@ -1165,13 +1242,14 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         if trades else None,
         "horizon_candles": PRED_LEN,
         "samples": samples,
+        "risk_usd": risk_usd,
         "trades": trades,
     }
 
 
 def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
                    checkpoints: int, gates: dict | None = None, record: bool = True,
-                   rule: str | None = None) -> str:
+                   rule: str | None = None, risk_usd: float = 500.0) -> str:
     job_id = uuid.uuid4().hex[:12]
     job: dict[str, Any] = {
         "id": job_id,
@@ -1196,7 +1274,8 @@ def start_backtest(symbol: str, interval: str, model_name: str, samples: int,
     def worker() -> None:
         try:
             result = simulate_backtest(symbol, interval, model_name, samples, checkpoints,
-                                       on_step=bump, gates=gates, rule=rule)
+                                       on_step=bump, gates=gates, rule=rule,
+                                       risk_usd=risk_usd)
             if record:
                 scoreboard.record(result)
             job.update(status="done", result=result, done=result["windows"], total=result["windows"])
@@ -1504,9 +1583,14 @@ class BacktestBody(BaseModel):
     # entries than the app's live signals. Omitted = the live gates.
     gates: dict[str, Any] | None = None
     record: bool = True  # False = score it here without touching the scoreboard
-    # Optional exit override, so one history can be scored both ways: "hold"
-    # (run to the horizon) or "bracket" (1.5x ATR stop / 2x ATR target).
+    # Optional exit override, so one history can be scored several ways: "hold"
+    # (run to the horizon), "bracket" (1.5x ATR stop / 2x ATR target), "trail"
+    # (1.5x ATR trailing stop) or "all"/"both" to score every exit on the same
+    # signals. "both" is kept as an alias of "all".
     exit: str | None = None
+    # Dollar loss a stop-out should cost when trades are risk-sized (see
+    # dual_exit.*.risk_pnl). One contract is still what the headline P&L uses.
+    risk_usd: float = 500.0
 
 
 class ScoreBody(BaseModel):
@@ -1573,13 +1657,15 @@ def backtest_start(body: BacktestBody):
         raise HTTPException(400, "Add this ticker to your watchlist first.")
     if body.interval not in INTERVAL_MS or body.model not in MODELS:
         raise HTTPException(400, "Unsupported interval or model.")
-    if body.exit not in (None, "hold", "bracket", "both"):
-        raise HTTPException(400, "exit must be 'hold', 'bracket' or 'both'.")
+    if body.exit not in (None, "hold", "bracket", "trail", "both", "all"):
+        raise HTTPException(400, "exit must be 'hold', 'bracket', 'trail', 'both' or 'all'.")
     if not 1 <= body.samples <= 10 or not 1 <= body.checkpoints <= 100:
         raise HTTPException(400, "Use 1-10 samples and 1-100 windows.")
+    if not 10 <= body.risk_usd <= 100000:
+        raise HTTPException(400, "risk_usd must be between 10 and 100,000.")
     return {"job": start_backtest(symbol, body.interval, body.model, body.samples,
                                   body.checkpoints, clean_gates(body.gates, body.interval),
-                                  body.record, rule=body.exit)}
+                                  body.record, rule=body.exit, risk_usd=body.risk_usd)}
 
 
 @app.get("/api/backtest/{job_id}")
