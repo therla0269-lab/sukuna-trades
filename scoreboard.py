@@ -33,6 +33,9 @@ def save(data: dict[str, dict]) -> None:
 def record(result: dict) -> dict:
     """Store (or replace) one ticker's latest backtest numbers."""
     data = load()
+    dual = result.get("dual_exit") or {}
+    hold = dual.get("hold") or {}
+    bracket = dual.get("bracket") or {}
     row = {
         "symbol": result["symbol"],
         "interval": result.get("interval", ""),
@@ -49,6 +52,13 @@ def record(result: dict) -> dict:
         # average greeks of the contracts it called, taken at entry
         "avg_delta": result.get("avg_delta"),
         "avg_theta_contract": result.get("avg_theta_contract"),
+        # Exit comparison and the year buckets, when the run scored all exits.
+        # These let the app total the book per ticker and per year.
+        "hold_pnl": hold.get("pnl"),
+        "hold_ex_best_pnl": hold.get("ex_best_pnl"),
+        "hold_median_pnl": hold.get("median_pnl"),
+        "bracket_pnl": bracket.get("pnl"),
+        "by_year": result.get("by_year"),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     data[row["symbol"]] = row

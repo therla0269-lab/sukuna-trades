@@ -1168,7 +1168,9 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
     def avg(subset: list[dict], key: str):
         return round(sum(t[key] for t in subset) / len(subset), 2) if subset else None
 
+    scored = [t for t in called if t.get("exits")]
     dual = None
+    by_year = None
     if rule in ("both", "all"):
         def median(values: list[float]) -> float:
             ordered = sorted(values)
@@ -1208,8 +1210,34 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
                 "risk_best_share_pct": round(100 * rbest / rtotal, 1) if rbest and rtotal and rtotal > 0 else None,
             }
 
-        scored = [t for t in called if t.get("exits")]
         dual = {label: side_totals(scored, label) for label in ("hold", "bracket", "trail")}
+
+        # Same trades, bucketed by the year they were opened, so it is obvious
+        # which years actually carried the run and which ones gave it back.
+        buckets: dict[int, list[dict]] = {}
+        for t in scored:
+            buckets.setdefault(datetime.fromtimestamp(t["at"], timezone.utc).year, []).append(t)
+        hold_total = dual["hold"]["pnl"]
+        by_year = []
+        for year in sorted(buckets):
+            bucket = buckets[year]
+            hp = [t["exits"]["hold"]["pnl"] for t in bucket]
+            bp = [t["exits"]["bracket"]["pnl"] for t in bucket]
+            hr = [t["exits"]["hold"]["risk_pnl"] for t in bucket]
+            year_pnl = round(sum(hp), 2)
+            best = max(hp) if hp else None
+            by_year.append({
+                "year": year,
+                "calls": len(bucket),
+                "hold_pnl": year_pnl,
+                "hold_best": round(best, 2) if best is not None else None,
+                "hold_ex_best_pnl": round(year_pnl - best, 2) if best is not None else None,
+                "hold_winners": len([p for p in hp if p > 0]),
+                "bracket_pnl": round(sum(bp), 2),
+                "risk_pnl": round(sum(hr), 2),
+                "hold_share_pct": round(100 * year_pnl / hold_total, 1)
+                if hold_total else None,
+            })
 
     return {
         "symbol": symbol,
@@ -1218,6 +1246,7 @@ def simulate_backtest(symbol: str, interval: str, model_name: str, samples: int,
         "gates": gates or DEFAULT_GATES,
         "exit_rule": rule or exit_rule(interval),
         "dual_exit": dual,
+        "by_year": by_year,
         "engine": engine or "unavailable",
         "windows": len(trades),
         "called": len(called),
@@ -1323,12 +1352,17 @@ def start_scoreboard_run(interval: str, model_name: str, samples: int, checkpoin
             job["current"] = symbol
             try:
                 scored = simulate_backtest(symbol, interval, model_name, samples, checkpoints,
-                                           gates=gates)
+                                           gates=gates, rule="all")
                 if record:
                     scoreboard.record(scored)
+                hold = (scored.get("dual_exit") or {}).get("hold") or {}
                 last_scored[symbol] = {k: scored.get(k) for k in (
                     "windows", "called", "hit_rate", "forecast_hit_rate", "base_rate",
                     "pnl_per_contract", "avg_return_pct")}
+                last_scored[symbol].update({
+                    "hold_pnl": hold.get("pnl"),
+                    "hold_ex_best_pnl": hold.get("ex_best_pnl"),
+                })
             except Exception as exc:  # keep scoring the rest
                 errors.append({symbol: str(exc)[:160]})
             job["done"] += 1

@@ -241,6 +241,7 @@ section{animation:fade .18s ease}
       <p class="note" id="sbNote" style="margin:10px 0 0">Highest hit rate first.</p>
       <div id="sbRows" style="margin-top:12px"></div>
     </div>
+    <div id="sbBook"></div>
 
     <div class="card">
       <h2 style="margin:0 0 6px;font-size:18px">Was it right?</h2>
@@ -788,6 +789,56 @@ function renderScoreboard(d){
       <div class="mid"><b>${row.forecast_hit_rate == null ? '—' : row.forecast_hit_rate.toFixed(0) + '%'}</b><br>base ${row.base_rate == null ? '—' : row.base_rate.toFixed(0) + '%'}</div>
       <div class="arrow">›</div>
     </div>`).join('');
+  const book = $('#sbBook');
+  if(book) book.innerHTML = bookTables(sb.rows);
+}
+
+const cashFmt = v => (v == null ? '—' : (v > 0 ? '+$' : v < 0 ? '−$' : '$') + Math.abs(v).toFixed(0));
+const toneCls = v => (v == null ? 'muted' : v > 0 ? 'up' : v < 0 ? 'down' : 'muted');
+
+/* Which tickers and which years carried the book. Built from the recorded runs,
+   so it works the moment the watchlist has been scored with all exits. */
+function bookTables(rows){
+  const withHold = (rows || []).filter(r => r.hold_pnl != null);
+  if(!withHold.length) return '';
+  const total = withHold.reduce((a, r) => a + r.hold_pnl, 0);
+  const share = v => (total ? (100 * v / total).toFixed(0) + '%' : '—');
+  const ranked = [...withHold].sort((a, b) => b.hold_pnl - a.hold_pnl);
+  const tickerRows = ranked.map(r => `<tr>
+      <td>${esc(r.symbol)}</td>
+      <td class="band">${r.called || 0}</td>
+      <td class="band ${toneCls(r.hold_pnl)}">${cashFmt(r.hold_pnl)}</td>
+      <td class="band">${share(r.hold_pnl)}</td>
+      <td class="band ${toneCls(r.hold_ex_best_pnl)}">${cashFmt(r.hold_ex_best_pnl)}</td>
+    </tr>`).join('');
+  const years = {};
+  withHold.forEach(r => (r.by_year || []).forEach(y => {
+    const b = years[y.year] = years[y.year] || {calls: 0, hold: 0, bracket: 0};
+    b.calls += y.calls; b.hold += y.hold_pnl; b.bracket += y.bracket_pnl;
+  }));
+  const yearKeys = Object.keys(years).sort();
+  const yearRows = yearKeys.map(y => {
+    const b = years[y];
+    return `<tr><td>${y}</td><td class="band">${b.calls}</td>
+      <td class="band ${toneCls(b.hold)}">${cashFmt(b.hold)}</td>
+      <td class="band">${share(b.hold)}</td>
+      <td class="band ${toneCls(b.bracket)}">${cashFmt(b.bracket)}</td></tr>`;
+  }).join('');
+  return `<div class="card" style="padding:14px 16px 8px">
+    <div class="sectionhead" style="margin:0 0 6px"><h3>Which tickers carry the book</h3><small>hold to horizon · one contract</small></div>
+    <table class="pred">
+      <tr><th>Ticker</th><th>Trades</th><th>Hold</th><th>Share</th><th>Without best</th></tr>
+      ${tickerRows}
+      <tr><td><b>Book</b></td><td class="band">${withHold.reduce((a, r) => a + (r.called || 0), 0)}</td>
+        <td class="band ${toneCls(total)}"><b>${cashFmt(total)}</b></td><td class="band">100%</td><td class="band">—</td></tr>
+    </table>
+    ${yearKeys.length ? `<div class="sectionhead" style="margin:14px 0 6px"><h3>Which years carry the book</h3><small>same trades, by entry year</small></div>
+    <table class="pred">
+      <tr><th>Year</th><th>Trades</th><th>Hold</th><th>Share</th><th>Stop + target</th></tr>
+      ${yearRows}
+    </table>` : ''}
+    <p class="note" style="margin:10px 0 0">Totals only include tickers scored with the exit comparison on (every run since this update), so tap “Score the whole watchlist” to fill the table. “Share” is that ticker's or year's slice of the book's total, and “Without best” removes its single best trade — if a small ticker's share disappears there, one trade made it.</p>
+  </div>`;
 }
 
 async function runScoreboard(){
@@ -940,6 +991,7 @@ function renderBacktest(r){
     <p class="note" style="margin:6px 0 0">P&amp;L buys one contract per signal at the app's own premium estimate and marks it again at the exit (target, stop or close), holding implied vol fixed. No commissions or slippage, so treat it as an estimate — a right direction can still lose money when the stop is hit first.</p>
   </article>
   ${exitCompare(r)}
+  ${yearTable(r)}
   <div class="card" style="padding:14px 16px 6px">
     <div class="sectionhead" style="margin:0 0 4px"><h3>Window by window</h3><small>oldest first</small></div>
     <table class="pred" id="btTable"></table>
@@ -953,6 +1005,28 @@ function renderBacktest(r){
       <td class="band ${t.pnl == null ? 'muted' : t.pnl > 0 ? 'up' : t.pnl < 0 ? 'down' : 'muted'}">${cash(t.pnl)}</td>
     </tr>`).join('');
   $('#btTable').innerHTML = `<tr><th>Date</th><th>Call</th><th>Result</th><th>Move</th><th>Outcome</th><th>P&amp;L</th></tr>${rows}`;
+}
+
+/* Per-year breakdown of one run: which years carried it, and which gave it back. */
+function yearTable(r){
+  const ys = r.by_year;
+  if(!ys || !ys.length) return '';
+  const share = v => (v == null ? '—' : v.toFixed(0) + '%');
+  return `<div class="card" style="padding:14px 16px 8px">
+    <div class="sectionhead" style="margin:0 0 6px"><h3>Which years carry it</h3><small>same trades, by entry year</small></div>
+    <table class="pred">
+      <tr><th>Year</th><th>Trades</th><th>Hold</th><th>Share</th><th>Without best</th><th>Stop + target</th></tr>
+      ${ys.map(y => `<tr>
+        <td>${y.year}</td>
+        <td class="band">${y.calls}</td>
+        <td class="band ${toneCls(y.hold_pnl)}">${cashFmt(y.hold_pnl)}</td>
+        <td class="band">${share(y.hold_share_pct)}</td>
+        <td class="band ${toneCls(y.hold_ex_best_pnl)}">${cashFmt(y.hold_ex_best_pnl)}</td>
+        <td class="band ${toneCls(y.bracket_pnl)}">${cashFmt(y.bracket_pnl)}</td>
+      </tr>`).join('')}
+    </table>
+    <p class="note" style="margin:10px 0 0">Every trade is filed under the year it was opened. “Share” is that year's part of the run's hold total, so a year with a small share is not what the number depends on; “Without best” drops that year's single best trade. A negative year with a negative “Without best” lost money on its own.</p>
+  </div>`;
 }
 
 function exitCompare(r){
